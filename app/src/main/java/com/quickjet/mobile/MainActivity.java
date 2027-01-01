@@ -267,6 +267,7 @@ public class MainActivity extends Activity {
         setStatus("正在准备下载引擎（第一次要十几秒）…", false);
         new Thread(() -> {
             try {
+                prepareFFmpeg();
                 YoutubeDL.INSTANCE.init(getApplicationContext());
                 String v = null;
                 try {
@@ -345,6 +346,95 @@ public class MainActivity extends Activity {
         return dir;
     }
 
+    /**
+     * 库只自己解压 python，不解压 ffmpeg 包（libffmpeg.zip.so）。
+     * 而 libffmpeg.so 动态链接到 libav* / libsw*，所以要把包解开到
+     * noBackupFilesDir/youtubedl-android/packages/ffmpeg，库设的
+     * LD_LIBRARY_PATH 才找得到；否则高清合并会失败、只能下单文件。
+     */
+    private void prepareFFmpeg() {
+        try {
+            File pkg = new File(getNoBackupFilesDir(), "youtubedl-android/packages/ffmpeg");
+            File libDir = new File(pkg, "usr/lib");
+            File[] have = libDir.listFiles();
+            if (have != null && have.length > 20) return;
+            libDir.mkdirs();
+
+            File zip = new File(getApplicationInfo().nativeLibraryDir, "libffmpeg.zip.so");
+            if (!zip.exists()) return;
+
+            byte[] buf = new byte[64 * 1024];
+            java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(
+                    new java.io.BufferedInputStream(new FileInputStream(zip)));
+            java.util.zip.ZipEntry e;
+            while ((e = zin.getNextEntry()) != null) {
+                String name = e.getName();
+                if (name.endsWith("/")) continue;
+                File out = new File(pkg, name);
+                File parent = out.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                OutputStream os = new FileOutputStream(out);
+                try {
+                    int n;
+                    while ((n = zin.read(buf)) > 0) os.write(buf, 0, n);
+                } finally {
+                    os.close();
+                }
+                out.setReadable(true, false);
+                out.setExecutable(true, false);
+            }
+            zin.close();
+
+            // zip 里 libavcodec.so.61 这类是符号链接占位（内容就是目标文件名），换成真文件
+            File[] libs = libDir.listFiles();
+            if (libs != null) {
+                for (File f : libs) {
+                    if (!f.isFile() || f.length() <= 0 || f.length() >= 80) continue;
+                    String txt = readSmall(f);
+                    if (txt == null) continue;
+                    txt = txt.trim();
+                    if (txt.length() == 0 || txt.indexOf('\u0000') >= 0 || !txt.contains(".so")) continue;
+                    File target = new File(libDir, new File(txt).getName());
+                    if (target.exists() && target.length() > 80 && !target.equals(f)) {
+                        copyFile(target, f);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String readSmall(File f) {
+        try {
+            InputStream in = new FileInputStream(f);
+            byte[] b = new byte[80];
+            int n;
+            try {
+                n = in.read(b);
+            } finally {
+                in.close();
+            }
+            if (n <= 0) return null;
+            return new String(b, 0, n, "UTF-8");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void copyFile(File src, File dst) {
+        try {
+            InputStream in = new FileInputStream(src);
+            OutputStream os = new FileOutputStream(dst);
+            try {
+                copyStream(in, os);
+            } finally {
+                in.close();
+                os.close();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void doDownload() {
         if (!ready) {
             toast("引擎还在准备，稍等一下");
@@ -379,57 +469,77 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             File result = null;
             try {
-                YoutubeDLRequest req = new YoutubeDLRequest(url);
-                req.addOption("-o", template);
-                req.addOption("--no-mtime");
-                req.addOption("--newline");
-                req.addOption("--no-playlist");
-                req.addOption("-f", "bv*+ba/b");
-                req.addOption("--merge-output-format", "mp4");
-                req.addOption("--retries", 5);
-                req.addOption("--fragment-retries", 5);
-
-                YoutubeDL.INSTANCE.execute(req, PROCESS_ID,
-                        new Function3<Float, Long, String, Unit>() {
-                            @Override
-                            public Unit invoke(Float progress, Long eta, String line) {
-                                if (progress != null && progress >= 0f) {
-                                    final int p = (int) (progress * 100f);
-                                    ui.post(() -> {
-                                        bar.setProgress(p);
-                                        percent.setText(p + "%");
-                                    });
-                                }
-                                if (line != null && line.trim().length() > 0) {
-                                    final String l = line.trim();
-                                    ui.post(() -> appendLog(l));
-                                }
-                                return Unit.INSTANCE;
-                            }
-                        });
-                result = newest(dir, before);
-                if (result != null) {
-                    final File f = result;
-                    ui.post(() -> appendLog("下载完成：" + f.getName()));
-                    exportToDownloads(f);
-                } else {
-                    ui.post(() -> appendLog("命令结束了，但没看到新文件，可能是链接不支持"));
-                }
+                result = runOnce(url, dir, template, before, true);
             } catch (final Throwable t) {
-                ui.post(() -> {
-                    appendLog("失败：" + msg(t));
-                    appendLog("补救：点「更新下载引擎」后再试一次");
-                });
-            } finally {
-                final boolean got = (result != null);
-                busy = false;
-                ui.post(() -> {
-                    btnStart.setEnabled(true);
-                    btnCancel.setVisibility(View.GONE);
-                    if (got) bar.setProgress(100);
-                });
+                ui.post(() -> appendLog("高清合并没成功：" + msg(t)));
             }
+
+            if (result == null) {
+                ui.post(() -> appendLog("改用单文件格式再试一次…"));
+                try {
+                    result = runOnce(url, dir, template, before, false);
+                } catch (final Throwable t2) {
+                    ui.post(() -> {
+                        appendLog("还是不行：" + msg(t2));
+                        appendLog("补救：点「更新下载引擎」后再试");
+                    });
+                }
+            }
+
+            if (result != null) {
+                final File f = result;
+                ui.post(() -> appendLog("下载完成：" + f.getName()));
+                exportToDownloads(f);
+            } else {
+                ui.post(() -> appendLog("没下到文件，可能是这个链接不支持"));
+            }
+
+            final boolean got = (result != null);
+            busy = false;
+            ui.post(() -> {
+                btnStart.setEnabled(true);
+                btnCancel.setVisibility(View.GONE);
+                if (got) bar.setProgress(100);
+            });
         }, "download").start();
+    }
+
+    /** 跑一次 yt-dlp：highQuality 优先分离流并合并，false 退到单文件。 */
+    private File runOnce(String url, File dir, String template, long before,
+                         boolean highQuality) throws Throwable {
+        YoutubeDLRequest req = new YoutubeDLRequest(url);
+        req.addOption("-o", template);
+        req.addOption("--no-mtime");
+        req.addOption("--newline");
+        req.addOption("--no-playlist");
+        if (highQuality) {
+            req.addOption("-f", "bv*+ba/b");
+            req.addOption("--merge-output-format", "mp4");
+        } else {
+            req.addOption("-f", "b");
+        }
+        req.addOption("--retries", 5);
+        req.addOption("--fragment-retries", 5);
+
+        YoutubeDL.INSTANCE.execute(req, PROCESS_ID,
+                new Function3<Float, Long, String, Unit>() {
+                    @Override
+                    public Unit invoke(Float progress, Long eta, String line) {
+                        if (progress != null && progress >= 0f) {
+                            final int p = (int) (progress * 100f);
+                            ui.post(() -> {
+                                bar.setProgress(p);
+                                percent.setText(p + "%");
+                            });
+                        }
+                        if (line != null && line.trim().length() > 0) {
+                            final String l = line.trim();
+                            ui.post(() -> appendLog(l));
+                        }
+                        return Unit.INSTANCE;
+                    }
+                });
+        return newest(dir, before);
     }
 
     private void doCancel() {
