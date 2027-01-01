@@ -39,6 +39,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Locale;
 
 import kotlin.Unit;
@@ -52,6 +53,9 @@ public class MainActivity extends Activity {
 
     private static final String OUT_DIR = "快捷下载";
     private static final String PROCESS_ID = "quickjet-job";
+    private static final int REQ_XHS = 21;
+    static final String UA_MOBILE = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+            + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
     private static final String BG_DARK = "#12213F";
     private static final String BG_PAGE = "#F2F4F8";
     private static final String TXT_MAIN = "#1A2233";
@@ -60,7 +64,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private EditText input;
-    private Button btnPaste, btnStart, btnCancel, btnUpdate;
+    private Button btnPaste, btnStart, btnCancel, btnUpdate, btnXhs;
     private ProgressBar bar;
     private TextView status, percent, log;
 
@@ -158,10 +162,20 @@ public class MainActivity extends Activity {
         btnCancel.setTextSize(14);
         btnCancel.setAllCaps(false);
         btnCancel.setVisibility(View.GONE);
-        LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(dp(76),
+        LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(dp(70),
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         lpCancel.leftMargin = dp(8);
         row2.addView(btnCancel, lpCancel);
+
+        btnXhs = new Button(this);
+        btnXhs.setText("小红书");
+        btnXhs.setTextSize(14);
+        btnXhs.setAllCaps(false);
+        LinearLayout.LayoutParams lpXhs = new LinearLayout.LayoutParams(dp(88),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpXhs.leftMargin = dp(8);
+        row2.addView(btnXhs, lpXhs);
+
         body.addView(row2, lp2);
 
         LinearLayout row3 = new LinearLayout(this);
@@ -236,6 +250,7 @@ public class MainActivity extends Activity {
         btnStart.setOnClickListener(v -> doDownload());
         btnCancel.setOnClickListener(v -> doCancel());
         btnUpdate.setOnClickListener(v -> doUpdate());
+        btnXhs.setOnClickListener(v -> openXhs());
     }
 
     private void setStatus(String text, boolean ok) {
@@ -348,7 +363,7 @@ public class MainActivity extends Activity {
 
     /**
      * 库只自己解压 python，不解压 ffmpeg 包（libffmpeg.zip.so）。
-     * 而 libffmpeg.so 动态链接到 libav* / libsw*，所以要把包解开到
+     * 而 libffmpeg.so 动态链接到 libav* 和 libsw* 那一堆，所以要把包解开到
      * noBackupFilesDir/youtubedl-android/packages/ffmpeg，库设的
      * LD_LIBRARY_PATH 才找得到；否则高清合并会失败、只能下单文件。
      */
@@ -433,6 +448,91 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    // ---------------- 小红书 ----------------
+
+    /** 开抓取窗口：把输入框里的链接带进去，没有就用探索页。 */
+    private void openXhs() {
+        if (!ready) {
+            toast("引擎还在准备，稍等一下");
+            return;
+        }
+        if (busy) {
+            toast("这单还没完");
+            return;
+        }
+        String cur = input.getText().toString().trim();
+        Intent it = new Intent(this, XhsActivity.class);
+        if (cur.startsWith("http")) it.putExtra("url", cur);
+        startActivityForResult(it, REQ_XHS);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_XHS || res != RESULT_OK || data == null) return;
+        ArrayList<String> urls = data.getStringArrayListExtra("urls");
+        if (urls == null || urls.isEmpty()) return;
+        input.setText(urls.get(0));
+        input.setSelection(urls.get(0).length());
+        beginXhs(urls);
+    }
+
+    /** 小红书直链：逐个试，成功一个就停。 */
+    private void beginXhs(final ArrayList<String> urls) {
+        busy = true;
+        btnStart.setEnabled(false);
+        btnCancel.setVisibility(View.VISIBLE);
+        bar.setProgress(0);
+        percent.setText("0%");
+        appendLog("----------");
+        appendLog("小红书直链：" + urls.size() + " 个候选");
+
+        final String template = new File(outDir(), "%(title).80s.%(ext)s").getAbsolutePath();
+        final long before = System.currentTimeMillis();
+
+        new Thread(() -> {
+            File got = null;
+            for (String u : urls) {
+                if (got != null) break;
+                final String one = u;
+                ui.post(() -> appendLog("试：" + one));
+                try {
+                    got = runDirect(one, template, before);
+                } catch (final Throwable t) {
+                    ui.post(() -> appendLog("这个地址不行：" + msg(t)));
+                }
+            }
+            if (got != null) {
+                final File f = got;
+                ui.post(() -> appendLog("下载完成：" + f.getName()));
+                exportToDownloads(f);
+            } else {
+                ui.post(() -> appendLog("候选地址全失败，回抓取窗口再试一次"));
+            }
+            final boolean ok = got != null;
+            busy = false;
+            ui.post(() -> {
+                btnStart.setEnabled(true);
+                btnCancel.setVisibility(View.GONE);
+                if (ok) bar.setProgress(100);
+            });
+        }, "xhs").start();
+    }
+
+    /** 直接下 http 直链（带 Referer，小红书 CDN 才给）。 */
+    private File runDirect(String url, String template, long before) throws Throwable {
+        YoutubeDLRequest req = new YoutubeDLRequest(url);
+        req.addOption("-o", template);
+        req.addOption("--no-mtime");
+        req.addOption("--newline");
+        req.addOption("--add-header", "Referer:https://www.xiaohongshu.com/");
+        req.addOption("--add-header", "User-Agent:" + UA_MOBILE);
+        req.addOption("--retries", 5);
+        req.addOption("--fragment-retries", 5);
+        YoutubeDL.INSTANCE.execute(req, PROCESS_ID, progressCb());
+        return newest(outDir(), before);
     }
 
     private void doDownload() {
@@ -521,25 +621,29 @@ public class MainActivity extends Activity {
         req.addOption("--retries", 5);
         req.addOption("--fragment-retries", 5);
 
-        YoutubeDL.INSTANCE.execute(req, PROCESS_ID,
-                new Function3<Float, Long, String, Unit>() {
-                    @Override
-                    public Unit invoke(Float progress, Long eta, String line) {
-                        if (progress != null && progress >= 0f) {
-                            final int p = (int) (progress * 100f);
-                            ui.post(() -> {
-                                bar.setProgress(p);
-                                percent.setText(p + "%");
-                            });
-                        }
-                        if (line != null && line.trim().length() > 0) {
-                            final String l = line.trim();
-                            ui.post(() -> appendLog(l));
-                        }
-                        return Unit.INSTANCE;
-                    }
-                });
+        YoutubeDL.INSTANCE.execute(req, PROCESS_ID, progressCb());
         return newest(dir, before);
+    }
+
+    /** 进度与日志回调（Kotlin 的函数类型，Java 侧用 Function3）。 */
+    private Function3<Float, Long, String, Unit> progressCb() {
+        return new Function3<Float, Long, String, Unit>() {
+            @Override
+            public Unit invoke(Float progress, Long eta, String line) {
+                if (progress != null && progress >= 0f) {
+                    final int p = (int) (progress * 100f);
+                    ui.post(() -> {
+                        bar.setProgress(p);
+                        percent.setText(p + "%");
+                    });
+                }
+                if (line != null && line.trim().length() > 0) {
+                    final String l = line.trim();
+                    ui.post(() -> appendLog(l));
+                }
+                return Unit.INSTANCE;
+            }
+        };
     }
 
     private void doCancel() {
