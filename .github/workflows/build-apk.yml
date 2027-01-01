@@ -1,0 +1,142 @@
+name: build-apk
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          set -uo pipefail
+          {
+            date; uname -a
+            java -version 2>&1 || true
+            echo "ANDROID_HOME=${ANDROID_HOME:-empty}"
+            curl -sS -o /dev/null -w "gradle code=%{http_code} time=%{time_total}\n" --max-time 90 -r 0-2000000 https://services.gradle.org/distributions/gradle-8.7-bin.zip || true
+            curl -sS -o /dev/null -w "maven code=%{http_code} time=%{time_total}\n" --max-time 60 https://repo.maven.apache.org/maven2/io/github/junkfood02/youtubedl-android/library/0.18.1/library-0.18.1.pom || true
+            curl -sS -o /dev/null -w "google code=%{http_code} time=%{time_total}\n" --max-time 60 https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/8.1.4/gradle-8.1.4.pom || true
+            df -h / | tail -1
+          } 2>&1 | tee -a /tmp/build.log
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Gradle 8.7
+        run: |
+          set -euo pipefail
+          {
+            mkdir -p "$HOME/tools"
+            curl -fSL --retry 3 --retry-delay 5 --max-time 900 -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+            unzip -q -o /tmp/gradle.zip -d "$HOME/tools"
+            echo "$HOME/tools/gradle-8.7/bin" >> $GITHUB_PATH
+            "$HOME/tools/gradle-8.7/bin/gradle" --version
+          } 2>&1 | tee -a /tmp/build.log
+
+      - name: 准备 Android SDK
+        run: |
+          set -uo pipefail
+          {
+            SDKM=$(find "${ANDROID_HOME:-/nonexistent}" -name sdkmanager -type f 2>/dev/null | head -1)
+            echo "sdkmanager=$SDKM"
+            if [ -n "$SDKM" ]; then
+              yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+              "$SDKM" "platforms;android-34" "build-tools;34.0.0" 2>&1 | tail -5 || true
+            fi
+          } 2>&1 | tee -a /tmp/build.log
+
+      - name: 生成应用图标
+        run: |
+          set -euo pipefail
+          {
+            pip install --quiet pillow
+            python3 tools/make_icons.py
+            ls -l app/src/main/res/mipmap-*/ic_launcher.png
+          } 2>&1 | tee -a /tmp/build.log
+
+      - name: 构建 APK
+        run: |
+          set -euo pipefail
+          {
+            gradle assembleDebug --no-daemon --stacktrace
+          } 2>&1 | tee -a /tmp/build.log
+
+      - name: 把 APK 放进 dist 目录并提交
+        if: success()
+        run: |
+          set -uo pipefail
+          APK=$(ls app/build/outputs/apk/debug/*.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then echo "没找到 APK"; exit 0; fi
+          mkdir -p dist
+          cp "$APK" dist/app-debug.apk
+          ls -lh dist/app-debug.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions@github.com"
+          git add -f dist/app-debug.apk
+          git commit -m "APK $(date -u +%Y%m%d-%H%M) [skip ci]" || echo "dist 无变化"
+          git push origin HEAD:main || echo "dist 推送失败"
+
+      - name: 上传构建附件
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickjet-mobile-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
+
+      - name: 回报结果
+        if: always()
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          JOB_STATE: ${{ job.status }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          API="https://api.github.com/repos/$REPO"
+          AUTH="Authorization: Bearer $TOKEN"
+          ACC="Accept: application/vnd.github+json"
+
+          APK=$(ls app/build/outputs/apk/debug/*.apk 2>/dev/null | head -1)
+          SIZE=""
+          if [ -n "$APK" ]; then SIZE=$(du -h "$APK" | cut -f1); fi
+          RAW="https://raw.githubusercontent.com/$REPO/main/dist/app-debug.apk"
+
+          {
+            echo "# 构建结果"
+            echo ""
+            echo "- 状态：$JOB_STATE"
+            echo "- 运行ID：$RUN_ID"
+            echo "- 提交：$COMMIT_SHA"
+            echo "- APK：$RAW"
+            echo "- APK 大小：${SIZE:-无}"
+            echo ""
+            echo "## 日志（末 400 行）"
+            echo ""
+            echo "\`\`\`"
+            sed 's/\x1b\[[0-9;]*m//g' /tmp/build.log 2>/dev/null | tail -400
+            echo "\`\`\`"
+          } > /tmp/report.md
+
+          COUNT=$(curl -sS -H "$AUTH" -H "$ACC" "$API/issues?state=all&per_page=100" | jq 'length')
+          NUM=$(( ${COUNT:-0} + 1 ))
+          TITLE="构建结果 #$NUM：$JOB_STATE"
+
+          PAYLOAD=$(jq -n --arg t "$TITLE" --rawfile b /tmp/report.md '{title:$t, body:$b}')
+          curl -sS -X POST -H "$AUTH" -H "$ACC" -H "Content-Type: application/json" -d "$PAYLOAD" "$API/issues" | head -c 200 || true
